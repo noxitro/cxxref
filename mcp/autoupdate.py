@@ -1,6 +1,9 @@
 """索引の自動更新。MCP サーバーが、索引の後にソースが変わったのを見つけたら、裏で作り直して少しだけ待つ。
 
   python -I autoupdate.py --dir <.index のフォルダ> [--full]   (サーバーが最低優先度の別プロセスで起動する)
+  python -I autoupdate.py --session <ソースのルート>          (セッションの始めに hook と拡張が切り離して起動する)
+
+--session は、問い合わせを待たずに、索引の後に変わったソースがあるかを確かめ、あれば作り直す(下の session)。
 
 作り方は scripts/index-project.ps1 が残す <索引>.recipe.json を使う。ふだんは ltidx -update だけを流し、
 新しいソース・消えた TU があるとき(--full)は、compile_commands.json も make-cdb.ps1 で作り直す。
@@ -520,6 +523,15 @@ def wait_done(d, since, timeout):
         time.sleep(0.1)
 
 
+def failed_before(d, idx, changed, new, now):
+    """前回の作り直しが失敗していて、その後に変わったソースが無ければ、その結果(update.json)。同じ失敗を毎回繰り返さない。
+    消えた TU だけのとき(変わった・新しいソースが無い)は、比べるものが無いので、やり直す。"""
+    st = read_state(d)
+    src = idx.sources()
+    newest = max((src[p][1] for p in changed + new if p in src), default=now)
+    return st if st and not st.get('ok') and st.get('finished', 0) >= newest else None
+
+
 def refresh(idx, paths, root, wait, trusted_only=False):
     """(引く索引, 出力の先頭に足す注記)。索引が古ければ作り直しを始め、wait 秒まで待つ。
     idx は ltq.Index。終わったら作り直した索引を開き直して返す。
@@ -557,11 +569,8 @@ def refresh(idx, paths, root, wait, trusted_only=False):
     n = len(changed) + len(new) + len(missing)
     asked = time.time()
     if not running(d):
-        st = read_state(d)
-        src = idx.sources()
-        newest = max((src[p][1] for p in changed + new if p in src), default=asked)
-        if st and not st.get('ok') and st.get('finished', 0) >= newest:
-            # 前回失敗してから何も変わっていない。同じ失敗を毎回繰り返さない
+        st = failed_before(d, idx, changed, new, asked)
+        if st:
             return idx, (f'auto-update: the last rebuild failed ({st.get("message")}); see {_path(d, "update.log")}. '
                          'Results use the current index. It is retried after the next source change.\n')
         start(d, full=bool(new or missing), trusted_only=trusted_only)
@@ -663,15 +672,196 @@ def work(d, full, trusted_only=False):
     return 0 if not errors else 1
 
 
+# ---- セッションの始めの確かめ -------------------------------------------------------------------------------------
+# hook(sessionStart)と拡張(Copilot CLI の起動時)が、索引のあるリポジトリで、切り離した最低優先度のプロセスとして起動する。
+# 問い合わせ(refs・check)を待たずに作り直しておき、最初の問い合わせで作り直しを待たないようにする。作り直しそのものは
+# 問い合わせのときと同じ work(同じ update.lock・update.json・update.log)。
+# 結果は .index\session.json に書く(拡張が見て、Copilot CLI の画面に始まりと終わりを出す)。
+#   state:  checking(確かめている)・updating(作り直している)・done
+#   result: fresh(変わったソースが無い)・updated・failed・failed-before(前回失敗してから何も変わっていない)・
+#           busy(ほかの作り直しが動いていた)・off(作り直しの記録が無い)・untrusted(この PC で作った索引でない)・error
+SESSION_STATE = 'session.json'
+SESSION_LOCK = 'session.lock'
+# hook と拡張は、同じセッションで続けて起動しうる(Copilot CLI の対話の画面は、sessionStart の hook を最初の依頼を送ったときに
+# 動かす【context-foundation の実測: 1.0.122】)。前の確かめがこの秒数のうちに済んでいれば、もう歩かない(同じ知らせも 2 度出さない)。
+# 結果が busy・error のときだけは、すぐやり直す
+RECENT_SECONDS = 60
+RETRY_RESULTS = ('busy', 'error')
+# ロック(session.lock・update.lock)は「開いたままのファイルは消せない」ことに頼るので、効くのは Windows だけ。ほかの OS では
+# 2 つが同時に走りうる(作り直しの順が前後するだけで、索引は壊れない想定。この道具は Windows 向け)
+
+
+def session_disabled(env=None):
+    """セッションの始めの確かめを切ってあるか(CRI_AUTO_UPDATE=0 は自動の作り直しのすべてを、CRI_SESSION_UPDATE=0 はこれだけを切る)。"""
+    env = os.environ if env is None else env
+    return env.get('CRI_AUTO_UPDATE') == '0' or env.get('CRI_SESSION_UPDATE') == '0'
+
+
+def lower_priority():
+    """このプロセスの優先度を最低にする(子の ltidx・make-cdb にも引き継がれる)。起動したのが hook でも拡張でも同じにする。"""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL('kernel32', use_last_error=True)
+            k.GetCurrentProcess.restype = wintypes.HANDLE
+            k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k.SetPriorityClass.restype = wintypes.BOOL
+            k.SetPriorityClass(k.GetCurrentProcess(), 0x40)  # IDLE_PRIORITY_CLASS
+        else:
+            os.nice(19)
+    except (OSError, AttributeError, ImportError):
+        pass
+
+
+def read_session(d):
+    try:
+        with open(_path(d, SESSION_STATE), encoding='utf-8') as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_session(d, st):
+    tmp = _path(d, f'{SESSION_STATE}.{os.getpid()}.tmp')
+    try:
+        try:
+            os.remove(tmp)  # 前に残ったもの。リンクを置かれていても、たどらずに消す
+        except FileNotFoundError:
+            pass
+        # 新しく作る(O_EXCL。リポジトリに置かれたリンクの先を書き換えない)
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644), 'w', encoding='utf-8') as f:
+            json.dump(st, f, ensure_ascii=False)
+        for i in range(20):  # Windows では、拡張が読んでいる間は置き換えに失敗しうる
+            try:
+                os.replace(tmp, _path(d, SESSION_STATE))
+                return
+            except PermissionError:
+                if i == 19:
+                    raise
+                time.sleep(0.05)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _take_session_lock(d):
+    """session.lock を開いたままにして示す(update.lock と同じ。Windows では開かれたファイルを消せないので、消せたら持ち主は
+    もういない)。取れなければ None。"""
+    lock = _path(d, SESSION_LOCK)
+    try:
+        return open(lock, 'x')
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        os.remove(lock)
+        return open(lock, 'x')
+    except OSError:  # FileExistsError も(消した後に、ほかのプロセスが先に取った)
+        return None
+
+
+def session(root, now=None):
+    """セッションの始めの確かめを 1 回流す。結果(上の result の値か、索引が無ければ none・取れなければ locked・
+    少し前に済んでいれば recent)を返す。例外は外に出さない(結果を error にする)。"""
+    try:
+        sys.path.insert(0, os.path.join(HERE, '..', 'query'))
+        import ltq
+        root = os.path.abspath(root)
+        paths = ltq.find_indexes(root)
+    except Exception:
+        return 'error'
+    if not paths:
+        return 'none'
+    d = os.path.dirname(os.path.abspath(paths[0]))
+    lock = _take_session_lock(d)
+    if lock is None:
+        return 'locked'
+    with lock:
+        try:
+            lock.write(str(os.getpid()))
+            lock.flush()
+            t0 = time.time() if now is None else now
+            prev = read_session(d) or {}
+            finished = prev.get('finished')  # リポジトリの中のファイルなので、形を信じない
+            if (prev.get('state') == 'done' and prev.get('result') not in RETRY_RESULTS
+                    and isinstance(finished, (int, float)) and 0 <= t0 - finished < RECENT_SECONDS):
+                result = 'recent'
+            else:
+                result = _session_run(d, root, paths, t0)
+        except Exception:
+            result = 'error'
+    try:
+        os.remove(_path(d, SESSION_LOCK))
+    except OSError:
+        pass
+    return result
+
+
+def _session_run(d, root, paths, t0):
+    import ltq
+    st = {'state': 'checking', 'pid': os.getpid(), 'started': t0, 'root': root}
+    _write_session(d, st)
+    result, message = 'error', ''
+    try:
+        if session_disabled():
+            result = 'off'
+            message = 'turned off (CRI_AUTO_UPDATE=0 or CRI_SESSION_UPDATE=0)'
+        elif any(recipe_of(p) is None for p in paths):
+            result, message = 'off', 'no .recipe.json; rebuild the index once with index-project.bat or /cxxref-index'
+        elif not all(trusted_recipe(p) for p in paths):
+            # 自動で始めるので、skill の経路と同じく、この PC で作った記録の索引だけを作り直す
+            result, message = 'untrusted', 'not built on this PC with index-project.bat or /cxxref-index'
+        elif running(d):
+            result, message = 'busy', 'another rebuild is running'
+        else:
+            idx = ltq.Index(paths, root)
+            changed, new, missing = idx.freshness()
+            n = len(changed) + len(new) + len(missing)
+            if not n:
+                result, message = 'fresh', f'{len(idx.sources())} sources checked'
+            else:
+                failed = failed_before(d, idx, changed, new, t0)
+                if failed:
+                    result, message = 'failed-before', str(failed.get('message') or '')
+                else:
+                    st.update({'state': 'updating', 'changed': n, 'full': bool(new or missing)})
+                    _write_session(d, st)
+                    asked = time.time()
+                    work(d, bool(new or missing), trusted_only=True)
+                    got = read_state(d)
+                    if not got or got.get('started', 0) < asked:
+                        result, message = 'busy', 'another rebuild was running'  # 先に update.lock を取られた
+                    elif got.get('ok'):
+                        result = 'updated'
+                    else:
+                        result, message = 'failed', str(got.get('message') or '')
+    except BaseException as e:  # 何が起きても止めない(前の索引はそのまま残る)
+        result, message = 'error', f'{type(e).__name__}: {e}'[:300]
+    finally:
+        st.update({'state': 'done', 'finished': time.time(), 'result': result, 'message': message})
+        _write_session(d, st)
+    return result
+
+
 def main():
     ap = argparse.ArgumentParser(prog='autoupdate')
     ap.add_argument('--dir', help='the .index folder')
+    ap.add_argument('--session', metavar='ROOT', help='check the index under ROOT at session start, and rebuild it if stale')
     ap.add_argument('--full', action='store_true', help='also regenerate compile_commands.json')
     ap.add_argument('--trusted-only', action='store_true', help='rebuild only indexes whose recipe was built on this PC')
     ap.add_argument('--trust', metavar='INDEX', help='record INDEX.recipe.json as built on this PC, and exit')
     a = ap.parse_args()
     if a.trust:
         return 0 if trust_recipe(os.path.abspath(a.trust)) else 1
+    if a.session:
+        lower_priority()
+        session(a.session)
+        return 0
     if not a.dir:
         ap.error('--dir is required')
     return work(os.path.abspath(a.dir), a.full, a.trusted_only)

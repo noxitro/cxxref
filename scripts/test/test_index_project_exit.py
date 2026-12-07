@@ -65,10 +65,41 @@ class IndexProjectExitTest(unittest.TestCase):
                 r = self.run_with(code)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
+    def test_waits_for_no_one_while_a_rebuild_holds_the_lock(self):
+        # 自動の作り直し(mcp/autoupdate.py の work)が update.lock を開いている間は、何もせずに 3 で終える(同じ索引に 2 つの
+        # ltidx が書かない)。持ち主のいないロック(閉じたファイル)は消して取り直し、終わったらロックを消す
+        os.makedirs(os.path.join(self.tmp, '.index'))
+        lock = os.path.join(self.tmp, '.index', 'update.lock')
+        with open(lock, 'x'):
+            r = self.run_with(0)
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn('自動の作り直しが動いています', r.stdout)
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, '.index', 'index.tsv.recipe.json')))
+        state = os.path.join(self.tmp, '.index', 'update.json')
+        r = self.run_with(0)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(lock))
+        # 結果を自動の作り直しと同じ形で書く(問い合わせは、ロックが開いている間これを待つ)
+        with open(state, encoding='utf-8') as f:
+            st = json.load(f)
+        self.assertTrue(st['ok'])
+        self.assertGreaterEqual(st['finished'], st['started'])
+        r = self.run_with(2)  # 失敗して終えるときもロックを消す
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(os.path.exists(lock))
+        with open(state, encoding='utf-8') as f:
+            self.assertFalse(json.load(f)['ok'])
+
     def test_missing_ltidx_variable(self):
         r = self.index(os.path.join(self.tmp, 'none', 'ltidx.exe'))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('LTIDX', r.stdout + r.stderr)
+        # ltidx の前に止まったら、自分が作った .index を残さない(残ると /cxxref-index がそこを索引のルートとみなす)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, '.index')))
+        os.makedirs(os.path.join(self.tmp, '.index'))  # 前からあった .index は消さない(ロックだけ返す)
+        r = self.index(os.path.join(self.tmp, 'none', 'ltidx.exe'))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(os.listdir(os.path.join(self.tmp, '.index')), [])
 
 
 LTIDX = os.environ.get('LTIDX') or os.path.join(HERE, '..', '..', 'indexer', 'build', 'ltidx.exe')

@@ -5,7 +5,76 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { ENABLE_ON_GONE, enableRoot, escapeMarkdown, findLtidx, gitTop, indexRoot, joinOptions, lastCwd, loadSdk, makeNotifier, parseEnableArgs, parseIndexArgs, parseProgress, pathKey, pluginRoot, progressNote, projectChoices, savedProject, runsUnderCli, SDK_NAMES, statusHint, targetRoot, wantDialog } from "./lib.mjs";
+import { ENABLE_ON_GONE, enableRoot, escapeMarkdown, findLtidx, gitTop, indexedRoot, indexRoot, joinOptions, lastCwd, loadSdk, makeNotifier, parseEnableArgs, parseIndexArgs, parseProgress, pathKey, pluginRoot, progressNote, projectChoices, savedProject, runsUnderCli, SDK_NAMES, sessionNotes, statusHint, targetRoot, wantDialog } from "./lib.mjs";
+
+test("indexedRoot: 親へさかのぼって、索引の本体(.tsv)のある .index を探す", () => {
+  const root = mkdtempSync(join(tmpdir(), "cxxref-ir-"));
+  try {
+    mkdirSync(join(root, "src", "deep"), { recursive: true });
+    mkdirSync(join(root, ".index"));
+    assert.equal(indexedRoot(join(root, "src", "deep")), "");  // .index はあるが、索引がまだ無い
+    writeFileSync(join(root, ".index", "index.tsv"), "");
+    assert.equal(indexedRoot(join(root, "src", "deep")), root);
+    assert.equal(indexedRoot(""), "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sessionNotes: 作り直しの始まりと終わりを 1 回ずつ出す", () => {
+  const seen = new Set();
+  const since = 1_000_000_000;
+  const base = { started: since / 1000 + 1, root: "R" };
+  assert.deepEqual(sessionNotes({ ...base, state: "checking" }, seen, since, "D"), []);
+  const up = sessionNotes({ ...base, state: "updating", changed: 3 }, seen, since, "D");
+  assert.equal(up.length, 1);
+  assert.match(up[0].text, /^cxxref: 索引の後に変わったソースが 3 個/);
+  assert.deepEqual(sessionNotes({ ...base, state: "updating", changed: 3 }, seen, since, "D"), []);  // 同じものは出さない
+  const done = sessionNotes({ ...base, state: "done", changed: 3, result: "updated", finished: base.started + 12.4 }, seen, since, "D");
+  assert.deepEqual(done, [{ text: "cxxref: 索引の自動の作り直しが終わりました(12 秒)", level: "" }]);
+  assert.deepEqual(sessionNotes({ ...base, state: "done", result: "updated" }, seen, since, "D"), []);
+});
+
+test("sessionNotes: 途中を見逃しても、終わりの前に始まりを出す。失敗は warning", () => {
+  const since = 1_000_000_000;
+  const st = { started: since / 1000, state: "done", changed: 1, result: "failed", message: "ltidx exit 3", finished: since / 1000 + 2 };
+  const out = sessionNotes(st, new Set(), since, join("R", ".index"));
+  assert.equal(out.length, 2);
+  assert.equal(out[1].level, "warning");
+  assert.match(out[1].text, /ltidx exit 3/);
+  assert.ok(out[1].text.includes(join("R", ".index", "update.log")));
+});
+
+test("sessionNotes: 未来に始まったもの(置かれた session.json)は出さない。変わらない結果は 1 セッションに 1 回", () => {
+  const now = 2_000_000_000_000;
+  const future = { started: now / 1000 + 3600, state: "done", result: "failed", message: "run x", finished: now / 1000 + 3601 };
+  assert.deepEqual(sessionNotes(future, new Set(), now - 1000, "D", now), []);
+  const seen = new Set();
+  const fresh = (s) => ({ started: s, state: "done", result: "fresh", finished: s + 1 });
+  assert.equal(sessionNotes(fresh(now / 1000), seen, now, "D", now + 2000).length, 1);
+  assert.deepEqual(sessionNotes(fresh(now / 1000 + 90), seen, now, "D", now + 92000), []);  // 最初の依頼で hook がまた確かめた
+  const upd = (s) => ({ started: s, state: "done", result: "updated", finished: s + 1 });
+  assert.equal(sessionNotes(upd(now / 1000 + 100), seen, now, "D", now + 102000).length, 1);
+  assert.equal(sessionNotes(upd(now / 1000 + 200), seen, now, "D", now + 202000).length, 1);  // 作り直しは毎回出す
+  const err = sessionNotes({ started: now / 1000, state: "done", result: "error", message: "boom" }, new Set(), now, "D", now);
+  assert.equal(err[0].level, "warning");
+});
+
+test("sessionNotes: 前のセッションのもの・黙るものは出さない", () => {
+  const since = 1_000_000_000;
+  const old = { started: since / 1000 - 60, state: "done", result: "fresh" };
+  assert.deepEqual(sessionNotes(old, new Set(), since, "D"), []);
+  const now = since / 1000;
+  for (const result of ["busy", "locked", "recent"]) {
+    assert.deepEqual(sessionNotes({ started: now, state: "done", result }, new Set(), since, "D"), [], result);
+  }
+  assert.deepEqual(sessionNotes({ started: now, state: "done", result: "off", message: "turned off (CRI_AUTO_UPDATE=0)" }, new Set(), since, "D"), []);
+  assert.match(sessionNotes({ started: now, state: "done", result: "off", message: "no .recipe.json" }, new Set(), since, "D")[0].text, /\/cxxref-index/);
+  assert.match(sessionNotes({ started: now, state: "done", result: "untrusted" }, new Set(), since, "D")[0].text, /\/cxxref-index/);
+  assert.equal(sessionNotes({ started: now, state: "done", result: "fresh" }, new Set(), since, "D")[0].text, "cxxref: 索引は最新です(変わったソースはありません)");
+  assert.deepEqual(sessionNotes(null, new Set(), since, "D"), []);
+  assert.deepEqual(sessionNotes({ state: "done" }, new Set(), since, "D"), []);
+});
 
 const notFound = (name) => Object.assign(new Error(`Cannot find package '${name.split("/").slice(0, 2).join("/")}' imported from x`),
   { code: "ERR_MODULE_NOT_FOUND" });

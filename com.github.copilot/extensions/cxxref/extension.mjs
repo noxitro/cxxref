@@ -16,6 +16,9 @@
 //                         on は断る(指示は MCP サーバーのツールを呼ばせるもので、0.5.10 からのプラグインには MCP サーバーが無い。
 //                         手で MCP サーバーを登録した人は scripts\setup-instructions.bat で足す)。
 //
+// 起動したときは、索引のあるリポジトリで、セッションの始めの確かめ(mcp\autoupdate.py --session。索引の後に変わったソースが
+// あれば裏で作り直す)を始め、その始まりと終わりをタイムラインに出す(下の sessionUpdate)。
+//
 // 拡張は Copilot CLI の実験的機能で、実験的機能(/settings experimental on か --experimental)か、機能フラグ
 // EXTENSIONS が有効なときだけ読み込まれる。
 // SDK は、ホストの版で名前が違う(lib.mjs の SDK_NAMES)ので、静的な import にせず、名前を順に試して読む。
@@ -24,7 +27,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } fr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ENABLE_ON_GONE, enableRoot, findLtidx, joinOptions, lastCwd, loadSdk, makeNotifier, parseEnableArgs, parseIndexArgs, parseProgress, pluginRoot, progressNote, projectChoices, savedProject, statusHint, targetRoot } from "./lib.mjs";
+import { ENABLE_ON_GONE, enableRoot, findLtidx, indexedRoot, joinOptions, lastCwd, loadSdk, makeNotifier, parseEnableArgs, parseIndexArgs, parseProgress, pluginRoot, progressNote, projectChoices, savedProject, sessionNotes, statusHint, targetRoot } from "./lib.mjs";
 
 const { joinSession } = await loadSdk((name) => import(name));
 
@@ -65,7 +68,7 @@ let running = null; // 走っている索引づくり(同時に 1 つだけ)
 // 利用者に見せる文は tell、進み具合は say で出す。GitHub Copilot app は session.log の info と warning を表示しない
 // (error だけ出る)ので、アプリで動いているときは tell の文をダイアログにも出す(lib.mjs の makeNotifier。
 // CXXREF_DISPLAY で切り替えられる)。session は下の joinSession で決まり、コマンドが呼ばれるのはその後
-const { tell, say, settled } = makeNotifier(() => session, process.env);
+const { tell, say, note, settled } = makeNotifier(() => session, process.env);
 
 // compile_commands.json の作り元(index-project.ps1 の -Project)。{ project }(""なら index-project に探させる)か、
 // やめるときは { stop: true }。候補が複数あれば、CLI のダイアログで選ばせる(モデルは呼ばない)。
@@ -186,13 +189,16 @@ async function indexCommand(ctx) {
     const update = had && !ia.full;  // 前回の索引があれば、変わった TU だけ(full なら最初から)
     const what = update ? "作り直し(変わった TU だけ)" : had ? "最初から作り直し" : "作り";
     await tell(`cxxref: 索引を${what}始めました(${root})。裏で動かすので、作業を続けてかまいません。ログ: ${log}`);
-    // index-project.ps1 は、索引ができたら 0、できなければ 2 で終える(ltidx の失敗や異常終了も 2)
+    // index-project.ps1 は、索引ができたら 0、できなければ 2 で終える(ltidx の失敗や異常終了も 2)。
+    // 自動の作り直しが動いていて update.lock を取れなければ 3
     const args = ["-Root", root, ...(pick.project ? ["-Project", pick.project] : []), ...(update ? ["-Update"] : [])];
     const stop = watchProgress(dir, Date.now());
     const r = await run(join(plugin, "scripts", "index-project.ps1"), args, log).finally(stop);
     const sec = Math.round((Date.now() - t0) / 1000);
     if (r.code === 0) {
       await tell(`cxxref: 索引ができました(${sec} 秒、${dir})。以後は skill の cxxref(「どこで使われているか」の問い)がこの索引を使い、コードを変えても自動で作り直します`);
+    } else if (r.code === 3) {  // index-project.ps1 が update.lock を取れなかった(自動の作り直しが同じ索引に書いている)
+      await tell("cxxref: 索引の自動の作り直しが裏で動いているので、始めませんでした。「作り直しが終わりました」の知らせを見てから、もう一度打ってください", "warning");
     } else {
       await tell(`cxxref: 索引づくりに失敗しました(${why(r)}、${sec} 秒)。ログ: ${log}`, "error");
     }
@@ -249,3 +255,32 @@ const session = await joinSession(joinOptions([
       },
     },
 ]));
+
+// セッションの始めの確かめ。索引の後に変わったソースがあれば、裏で作り直しておく(mcp\autoupdate.py の session)。
+// hook(sessionStart)も同じものを始めるが、Copilot CLI の対話の画面は、その hook を起動したときでなく最初の依頼を送ったときに
+// 動かす【context-foundation の実測: 1.0.122】。そこで拡張は、起動したときに自分でも始める。同時には 1 つしか走らず、
+// 少し前に済んでいれば、後から来た方は歩かない(session.lock と RECENT_SECONDS)。
+// 結果(.index\session.json)を数秒おきに見て、作り直しの始まりと終わりをタイムラインに出す(アプリではダイアログにしない)
+const started = Date.now();
+async function sessionUpdate() {
+  // 切ってあれば、始めないし見回りもしない(リポジトリに置かれた session.json を出さない)
+  if (process.env.CRI_AUTO_UPDATE === "0" || process.env.CRI_SESSION_UPDATE === "0") return;
+  const cwd = lastCwd(await session.getEvents()) || process.cwd();
+  const root = indexedRoot(cwd);
+  if (!root) return;
+  const plugin = pluginRoot(dirname(fileURLToPath(import.meta.url)));
+  // 切り離し方(窓を作らない・ジョブから外す・優先度・作業フォルダ)は hook の start_update に任せる。python が無ければ黙る
+  const p = spawn("python", ["-I", join(plugin, "scripts", "cxxref_hook.py"), "start-update", root],
+    { stdio: "ignore", windowsHide: true, cwd: tmpdir() });
+  p.on("error", () => { });
+  p.unref();
+  const dir = join(root, ".index");
+  const seen = new Set();
+  const tick = () => {
+    let st = null;
+    try { st = JSON.parse(readFileSync(join(dir, "session.json"), "utf8")); } catch { return; }
+    for (const n of sessionNotes(st, seen, started, dir)) note(n.text, n.level).catch(() => { });
+  };
+  setInterval(tick, 3000).unref?.();
+}
+sessionUpdate().catch(() => { });
