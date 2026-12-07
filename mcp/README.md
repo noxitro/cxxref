@@ -31,7 +31,7 @@ code-ref-index-mcp.cmd [--root <ソースのルート>] [--index <索引.tsv>] [
   - 索引が見つからなければ、索引の作り方(`scripts\index-project.ps1` と、ltidx が無ければ `scripts\get-ltidx.ps1`)を、このサーバーの隣の絶対パスで添えます。`pwsh -NoProfile -ExecutionPolicy Bypass -File "…"` の形なので、PowerShell でも cmd でもそのまま動きます(`"…\index-project.bat" -Root …` の形は、PowerShell では構文エラーになります)
 - `--index` を省くと、`<ルート>\.index` の中の索引本体(構成ごとの `<名前>.tsv`)をすべてまとめて引きます
 - 環境変数 `CRI_ROOT` と `CRI_INDEX` でも指定できます
-- `--auto-update-wait`(既定 10 秒)と `--no-auto-update` は、下の「索引の自動更新」を参照してください。環境変数 `CRI_AUTO_UPDATE_WAIT`・`CRI_AUTO_UPDATE=0` でも指定できます
+- `--auto-update-wait`(既定 10 秒)と `--no-auto-update` は、下の「索引の自動更新」を参照してください。環境変数 `CRI_AUTO_UPDATE_WAIT`・`CRI_AUTO_UPDATE=0` でも指定できます。セッションの始めの確かめ(プラグインの hook と拡張)だけを切るときは `CRI_SESSION_UPDATE=0` です
 - `--no-resident` を付けると、下の「呼び出しをまたいで保つもの」を使わず、呼ぶたびにソースと索引を全部読みます(前の版と同じ動き)。環境変数 `CRI_RESIDENT=0` でも指定できます
 - `--max-output-bytes`(既定 18,000)は、結果の大きさの上限です。超えると、`refs` は次の順に出し直し、収まった最初のものを返します。どれでも収まらなければ末尾を切って、そう書き添えます。環境変数 `CRI_MAX_OUTPUT_BYTES` でも指定でき、0 で切りません
   1. (仮想関数のとき)全文のまま、上書きの族(`virtual dispatch` の上書きと、上書きへ解決された呼び出し)だけを 10 個までにしたもの(`ltq refs --family 10`)。呼び出し・参照・定義は 1 行も減らしません
@@ -69,7 +69,19 @@ code-ref-index-mcp.cmd [--root <ソースのルート>] [--index <索引.tsv>] [
   ```
 
 - **判定**: ファイルの更新日時が索引より新しいかで決めます。`.vcxproj` のコンパイルの設定だけを変えた(ソースは変えていない)ときは気づかないので、`index-project.bat -Update` を手で実行します
+- **/cxxref-index との関係**: `index-project.ps1` も、終わるまで同じ `update.lock` を開いたままにします。作り直しが走っている間に `index-project`(`/cxxref-index`)を動かすと、何もせずに終了コード 3 で終えます。逆に `index-project` の最中は、自動の作り直しは始まりません。そのとき問い合わせは、`index-project` が終わりに書く `update.json` を待ち、間に合えば新しい索引で答えます
 - **待つ時間の上限**: Copilot CLI はサーバーごとにツール呼び出しの待ち時間を設定できます(`copilot mcp add --timeout <ms>`)。既定値は公式の文書で見つけられませんでした。既定の 10 秒は、他の Copilot クライアントで報告されている上限(Eclipse 版の 60 秒)より十分短くしてあります【既報】
+
+### セッションの始めの確かめ
+
+プラグインの hook(sessionStart)と拡張(Copilot CLI が拡張を起動したとき)は、索引のあるリポジトリで `python -I autoupdate.py --session <ルート>` を切り離して始めます(待ちません)。問い合わせを待たずに上と同じ作り直しを済ませ、最初の `refs` で作り直しを待たないようにするためです。
+
+1. `.index\session.lock` を開いたままにして、同時には 1 つだけ走らせます。前の確かめが 60 秒のうちに済んでいれば(結果が busy・error のときを除く)、何もしません。hook と拡張の両方が同じセッションで始めるためです
+2. 次のときは作り直しません: `CRI_AUTO_UPDATE=0` か `CRI_SESSION_UPDATE=0`、作り直しの記録が無い、この PC で作った記録でない(skill の経路と同じ登録を見ます)、ほかの作り直しか `index-project` が動いている(busy)、前回の作り直しが失敗してから何も変わっていない
+3. それ以外は、問い合わせのときと同じやり方で変わったソースを探し、あれば同じ `work`(同じ `update.lock`・`update.json`・`update.log`)で作り直します。プロセスの優先度は自分で最低にします(子の ltidx・make-cdb にも引き継がれます)
+4. 結果を `.index\session.json` に書きます(`state`: checking・updating・done、`result`: fresh・updated・failed・failed-before・busy・off・untrusted・error)。拡張はこれを 3 秒ごとに見て、始まりと終わりを Copilot CLI の画面に出します。変わらない結果(最新・登録が無いなど)は 1 セッションに 1 回だけ出します。始まりが拡張の起動より前のもの(前のセッション)と、今より後のもの(置かれたファイル)は出しません
+
+Windows では、窓を作らず(`CREATE_NO_WINDOW`。`DETACHED_PROCESS` は子の ltidx が窓を開くので使いません)、新しいプロセスグループにし、ジョブから外せれば外して始めます。作業フォルダは一時フォルダにします(作り直しの間も、リポジトリやプラグインのフォルダを消したり改名したりできるように)。ほかの OS では、開いたファイルを消せるのでロックが効かず、2 つが同時に走りえます。
 
 ## 呼び出しをまたいで保つもの
 
@@ -157,5 +169,5 @@ Copilot CLI は、許可リストに無い MCP サーバーの初期化時の説
 - 結果が大きくて短い形(`--compact`)で出し直すときは、同じ呼び出しの中の索引の検索とテキスト検索の結果を使い回します
 - TU が読んだファイルの一覧(`.deps.tsv` の 2 列目)を、`.index\<索引>.tsv.seen.cache` に書き残します。`.deps.tsv` の大きさと更新日時が同じ間は、`.deps.tsv`(UE5 で 6.7 GB)を読まずにこれを使います。書けないフォルダでは書かずに続けます
 - Unreal Engine 5(索引 10 GB、ソース 20 万ファイル)では、1 回の `refs` が 43〜91 秒から 19〜33 秒になりました(サーバーを立ち上げ直した後の 1 回目から。結果は前と同じ)。その後、上の「呼び出しをまたいで保つもの」で、温まった後の 1 回が 1.8〜6.6 秒、起動し直した後の 1 回目が 8.5 秒になりました。C/C++ 以外のファイルを大きさで除かなくなった今は、1.6〜8.2 秒と 12.5 秒です(`../docs/design.md` の「Unreal Engine 5 での計測」)
-- 自動更新は `.index` の中に `update.lock`(作り直し中だけ)・`update.json`(前回の結果)・`update.log` を置きます
+- 自動更新は `.index` の中に `update.lock`(作り直し中だけ)・`update.json`(前回の結果)・`update.log` を置きます。セッションの始めの確かめは `session.lock`(確かめている間だけ)・`session.json`(前回の結果)も置きます
 - MCP の stdio トランスポートの、ツールに要る範囲(`initialize`・`tools/list`・`tools/call`・`ping`)だけを実装しています

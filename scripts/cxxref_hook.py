@@ -378,21 +378,64 @@ def redirect_grep(data):
             'else, or for the text matches, run the same grep again (this note is shown once per session).')
 
 
+AUTOUPDATE = os.path.join(HERE, '..', 'mcp', 'autoupdate.py')
+
+
+def start_update(root, popen=None):
+    """セッションの始めの確かめ(mcp/autoupdate.py --session)を、切り離した別プロセスで始める。待たない。
+    始めたら True。切ってある(CRI_AUTO_UPDATE=0・CRI_SESSION_UPDATE=0)・始められなければ False。
+    Windows では DETACHED_PROCESS を使わない(子の ltidx が窓を開く【context-foundation の実測】)。窓を作らず、
+    新しいプロセスグループにし、ジョブから外せれば外す(起動した Copilot がジョブで子を止めても、作り直しを途中で止めない)。
+    優先度は autoupdate.py が自分で最低にする(拡張から起動したときも同じにするため)。"""
+    if os.environ.get('CRI_AUTO_UPDATE') == '0' or os.environ.get('CRI_SESSION_UPDATE') == '0':
+        return False
+    import subprocess
+    popen = popen or subprocess.Popen
+    args = [sys.executable, '-I', os.path.realpath(AUTOUPDATE), '--session', root]
+    # 作業フォルダは一時フォルダ(リポジトリやプラグインのフォルダにすると、作り直しの間そのフォルダを消せない・改名できない)
+    import tempfile
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+              cwd=tempfile.gettempdir())
+    if os.name == 'nt':
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.IDLE_PRIORITY_CLASS
+        for extra in (0x01000000, 0):  # CREATE_BREAKAWAY_FROM_JOB。ジョブが外すのを許さなければ、外さずに始める
+            try:
+                popen(args, creationflags=flags | extra, **kw)
+                return True
+            except OSError:
+                continue
+        return False
+    try:
+        popen(args, start_new_session=True, **kw)
+        return True
+    except OSError:
+        return False
+
+
 def session_start(data):
     """sessionStart: 索引のあるリポジトリでだけ、索引を引く場面と、そのコマンドを知らせる。索引が無ければ何も足さない
     (skill の説明文だけでは、使わないモデルがいた【実測: Claude Haiku 5.5 は grep から始めた。gpt-6-luna は読んだ】)。
-    grep の振り向けを入れているときは、その記録もここで消す(続きから再開したセッションでは消さない)。"""
+    grep の振り向けを入れているときは、その記録もここで消す(続きから再開したセッションでは消さない)。
+    索引の後に変わったソースがあれば作り直す確かめも、裏で始める(start_update。待たない)。"""
     root = index_root(data.get('cwd'))
     if root is not None:
         if redirect_enabled() and data.get('source') != 'resume':
             _unmark(root)
         cmd = cli_command()
         sys.stdout.write(json.dumps({'additionalContext': SESSION_NOTE_CMD.format(cmd=cmd) if cmd else SESSION_NOTE}))
+        sys.stdout.flush()
+        try:
+            start_update(root)
+        except Exception:  # 補助。何があってもセッションは止めない
+            pass
     return 0
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['start-update']:  # Copilot CLI の拡張が、起動したときに呼ぶ(標準入力は読まない)
+        root = index_root(argv[1]) if len(argv) == 2 else None
+        return 0 if root is not None and start_update(root) else 1
     try:
         data = json.loads(sys.stdin.buffer.read().decode('utf-8', 'replace') or '{}')
     except ValueError:

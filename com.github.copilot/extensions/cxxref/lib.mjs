@@ -1,6 +1,6 @@
 // /cxxref-index・/cxxref-enable の、Copilot の SDK に依らない部分(テストできるように分けた。test は mcp/test/test_plugin.py が node --test で流す)。
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep, win32 } from "node:path";
 
 // プラグインのルート(plugin.json と scripts\index-project.ps1 のあるフォルダ)。start から親へさかのぼる
@@ -141,6 +141,9 @@ export function makeNotifier(getSession, env) {
   };
   return {
     say: (message) => log(message),
+    // タイムラインにだけ出す(アプリでもダイアログにしない。コマンドの外でダイアログを開くと、アプリのスラッシュコマンドが
+    // 使えなくなる【context-foundation の実測】)。level は "" か "warning"
+    note: (message, level) => log(message, level || undefined),
     tell: (message, level) => {
       if (useDialog && level !== "error") queue = queue.then(() => show(message)).catch(() => { });
       return log(message, level);
@@ -308,3 +311,55 @@ export async function loadSdk(load, names = SDK_NAMES) {
 // joinSession に渡す設定。スラッシュコマンドの置き場も SDK の版で違う: @microsoft/copilot-sdk は interaction.commands、
 // @github/copilot-sdk は commands。どちらの SDK も、知らない方の置き場は読まないので、両方に同じものを置く
 export const joinOptions = (commands) => ({ commands, interaction: { commands } });
+
+// 作業フォルダから親へさかのぼって、.index の中に .tsv のあるフォルダ。無ければ ""(hook の index_root とほぼ同じ探し方。
+// 違いは、.index を一覧できないときも親へ続けること。どちらも隣のファイル(.tu.tsv など)だけの .index も拾うが、そのときは
+// autoupdate.py の session が索引の本体を見つけられず、何も書かずに終わる)
+export function indexedRoot(start) {
+  if (!start) return "";
+  for (let d = resolve(start); ; d = dirname(d)) {
+    try {
+      if (readdirSync(join(d, ".index")).some((f) => f.endsWith(".tsv"))) return d;
+    } catch { /* .index が無い・読めない */ }
+    if (dirname(d) === d) return "";
+  }
+}
+
+// セッションの始めの確かめ(mcp\autoupdate.py の session が .index\session.json に書く状態)から、画面に出す文を決める。
+// st は session.json の中身(無ければ null)、seen はもう出した印の集合(書き換える)、since は拡張が起動した時刻(ミリ秒)、
+// dir は .index のフォルダ、now は今の時刻(ミリ秒)。since より前に始まった確かめ(前のセッションのもの)と、始まりが
+// 今より後のもの(リポジトリに置かれた session.json)は出さない。{ text, level }(level は "" か "warning")の並びを返す。
+// 出さないもの: busy・recent・locked(ほかが動いている・少し前に済んだ)、環境変数で切ったときの off。
+// 変わらない結果(最新・登録が無い・記録が無い・前回の失敗のまま)は、確かめが何度走っても 1 セッションに 1 回だけ出す
+const ONCE_PER_SESSION = new Set(["fresh", "untrusted", "off", "failed-before"]);
+export function sessionNotes(st, seen, since, dir, now = Date.now()) {
+  if (!st || typeof st !== "object" || typeof st.started !== "number") return [];
+  if (st.started * 1000 < since - 5000 || st.started * 1000 > now + 5000) return [];
+  const out = [];
+  const once = (key, text, level = "") => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ text: `cxxref: ${text}`, level });
+  };
+  const id = String(st.started);
+  if (st.state === "updating" || (st.state === "done" && st.changed)) {
+    once(`${id}:updating`, `索引の後に変わったソースが ${Number(st.changed) || 0} 個あるので、索引を裏で作り直しています(最低優先度)。` +
+      "終わるまでの問い合わせは、今の索引(変わった行を付け直したもの)で答えます");
+  }
+  if (st.state !== "done") return out;
+  const sec = typeof st.finished === "number" ? Math.max(0, Math.round(st.finished - st.started)) : 0;
+  const msg = String(st.message ?? "").slice(0, 300);
+  const log = join(dir, "update.log");
+  const rebuild = "/cxxref-index を 1 回実行すると、以後は自動で作り直します";
+  const text = {
+    fresh: ["索引は最新です(変わったソースはありません)"],
+    updated: [`索引の自動の作り直しが終わりました(${sec} 秒)`],
+    failed: [`索引の自動の作り直しに失敗しました(${msg})。今の索引で答えます。ログ: ${log}`, "warning"],
+    "failed-before": [`前回の索引の作り直しが失敗したままです(${msg})。ソースを変えると、もう一度試します。ログ: ${log}`, "warning"],
+    error: [`索引の確かめで誤りが起きました(${msg})`, "warning"],
+    untrusted: [`この索引は、この PC の /cxxref-index(index-project)で作ったものではないので、自動では作り直しません。${rebuild}`],
+    off: /^turned off/.test(msg) ? null : [`この索引には作り直しの記録が無いので、自動では作り直しません。${rebuild}`],
+  }[st.result];
+  if (text) once(ONCE_PER_SESSION.has(st.result) ? `done:${st.result}` : `${id}:done`, ...text);
+  return out;
+}

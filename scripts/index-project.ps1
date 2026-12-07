@@ -25,6 +25,46 @@ if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encod
 if (-not $Root) { $Root = Read-Host 'ソースのルート' }
 if ($Name -notmatch '^[A-Za-z0-9_-]+$') { throw "-Name は英数字・_・- のみ: $Name" }
 $Root = (Resolve-Path $Root).Path
+$madeIndexDir = -not (Test-Path -LiteralPath "$Root\.index")
+New-Item -ItemType Directory "$Root\.index" -Force | Out-Null
+# 自動の作り直し(mcp\autoupdate.py の work。問い合わせのときと、セッションの始めの確かめから動く)と同じ update.lock を、
+# 終わるまで開いたままにする。同じ索引に 2 つの ltidx が同時に書かないように。Windows では開いたファイルを消せないので、
+# 消せたロックは持ち主がもういない(消して取り直す)。取れなければ、終了コード 3 で何もせずに終える(/cxxref-index が見る)。
+# 消されかけのファイル(ほかのプロセスが開いたまま消した)は、作ろうとするとアクセス拒否になるので、それも取れないに数える
+$lockPath = "$Root\.index\update.lock"
+$lock = $null
+foreach ($try in 1, 2) {
+    try { $lock = [IO.File]::Open($lockPath, 'CreateNew', 'Write', 'Read'); break }
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        if ($try -eq 1) { try { Remove-Item -LiteralPath $lockPath -Force -ErrorAction Stop } catch { } }
+    }
+}
+if (-not $lock) {
+    "索引の自動の作り直しが動いています。終わってからやり直してください($lockPath)"
+    exit 3
+}
+$updateStarted = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+# ltidx を動かした後は、結果を update.json(自動の作り直しと同じ形)に書いてからロックを返す。問い合わせ(mcp\autoupdate.py の
+# refresh)は、ロックが開いている間は作り直しを始めずに update.json を待つので、書かないと待ち時間いっぱい待たせる
+function Write-UpdateState([bool]$ok, [string]$message = '') {
+    try {
+        $state = [ordered]@{ started = $updateStarted; finished = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0; ok = $ok; message = $message }
+        $tmp = "$Root\.index\update.json.ps-$PID.tmp"
+        $state | ConvertTo-Json -Compress | Set-Content -LiteralPath $tmp -Encoding utf8NoBOM
+        Move-Item -LiteralPath $tmp -Destination "$Root\.index\update.json" -Force
+    } catch { }
+}
+function Close-Lock {
+    if ($lock) { $lock.Dispose(); $script:lock = $null }
+    Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+}
+# ltidx の前に止まったとき(compile_commands.json や ltidx が無いなど)は、ロックを返し、自分が作った .index を消す
+# (空の .index が残ると、/cxxref-index がそこを索引のルートとみなす)。update.json は書かない(自動の作り直しを止めない)
+trap {
+    Close-Lock
+    if ($madeIndexDir) { Remove-Item -LiteralPath "$Root\.index" -Recurse -Force -ErrorAction SilentlyContinue }
+    break
+}
 if (-not $Cdb -and -not $Project -and (Test-Path "$Root\compile_commands.json")) { $Cdb = $Root }
 $mk = $null
 if (-not $Cdb) {
@@ -50,7 +90,6 @@ if (-not $exe) {
     throw "ltidx.exe not found. Run $(Join-Path $PSScriptRoot 'get-ltidx.bat') once (or build it with indexer\build.bat)."
 }
 
-New-Item -ItemType Directory "$Root\.index" -Force | Out-Null
 # 索引は git に入れない。プロジェクトの .gitignore は書き換えず、.index の中に「全部を無視する」.gitignore を置く
 if (-not (Test-Path -LiteralPath "$Root\.index\.gitignore")) {
     [IO.File]::WriteAllText("$Root\.index\.gitignore", "# cxxref の索引(index-project.bat が置いた)。git に入れない`n*`n")
@@ -78,6 +117,7 @@ if (-not $py) {
     }
 }
 $t0 = Get-Date
+$madeIndexDir = $false  # ここからは .index に索引ができうる。途中で止まっても消さない
 $ltidxArgs = @('-p', "`"$Cdb`"", '-root', "`"$Root`"", '-o', "`"$out`"", '-j', $Jobs)
 if ($Update) {
     if (Test-Path "$out.deps.tsv") { $ltidxArgs += '-update' }
@@ -95,6 +135,8 @@ if ($p.ExitCode -eq 1) {
     "解析にエラーのあった TU があります(.index\$Name.tsv.tu.tsv の ok=0)。その TU だけにある参照は索引に入りません"
 } elseif ($p.ExitCode -ne 0) {
     "索引を作れませんでした(ltidx の終了コード $($p.ExitCode)。.index\$Name.log を見てください)。前の索引はそのまま残っています"
+    Write-UpdateState $false "index-project: ltidx exit $($p.ExitCode)"
+    Close-Lock
     exit 2
 }
 # 差分パス: 無効な #if の中の呼び出しや定義を、索引の差分にする。失敗しても索引はできているので、知らせるだけ
@@ -114,4 +156,6 @@ if (-not $NoAlt) {
         if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
     }
 }
+Write-UpdateState $true
+Close-Lock
 exit 0

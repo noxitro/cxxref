@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
@@ -55,7 +56,8 @@ class SkillTest(unittest.TestCase):
         root = tempfile.mkdtemp()
         try:
             os.makedirs(os.path.join(root, 'src'))
-            env = dict(os.environ, LOCALAPPDATA=root)  # 振り向けの記録を、利用者の %LOCALAPPDATA% に書かない
+            # 振り向けの記録を、利用者の %LOCALAPPDATA% に書かない。裏の確かめ(SessionUpdateTest で見る)は始めない
+            env = dict(os.environ, LOCALAPPDATA=root, CRI_SESSION_UPDATE='0')
             run = lambda cwd: subprocess.run([sys.executable, '-I', HOOK, 'session'], capture_output=True, timeout=30,
                                              env=env,
                                              input=json.dumps({'cwd': cwd, 'source': 'new'}).encode()).stdout.decode()
@@ -92,7 +94,8 @@ class SkillTest(unittest.TestCase):
             os.makedirs(os.path.join(base, 'repo', '.index'))
             open(os.path.join(base, 'repo', '.index', 'index.tsv'), 'w').close()
             p = subprocess.run([sys.executable, '-I', os.path.join(plugin, 'scripts', 'cxxref_hook.py'), 'session'], capture_output=True,
-                               timeout=30, input=json.dumps({'cwd': os.path.join(base, 'repo')}).encode())
+                               timeout=30, input=json.dumps({'cwd': os.path.join(base, 'repo')}).encode(),
+                               env=dict(os.environ, CRI_SESSION_UPDATE='0'))
             note = json.loads(p.stdout.decode())['additionalContext']
             self.assertIn('load the cxxref skill', note)
             self.assertNotIn('python -I', note)
@@ -208,6 +211,111 @@ class SkillTest(unittest.TestCase):
             shutil.rmtree(base)
 
 
+class SessionUpdateTest(unittest.TestCase):
+    """sessionStart の hook が、索引のあるリポジトリでだけ、裏の確かめ(mcp/autoupdate.py --session)を切り離して始める。
+    作り直しそのもの(ltidx が要る)は test_autoupdate.py の SessionTest で見る。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.root, 'src'))
+        self.dir = os.path.join(self.root, '.index')
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, 'index.tsv'), 'w', encoding='utf-8') as f:
+            f.write('')
+        self.env = {k: v for k, v in os.environ.items() if k not in ('CRI_AUTO_UPDATE', 'CRI_SESSION_UPDATE')}
+        self.env['LOCALAPPDATA'] = os.path.join(self.root, 'appdata')  # 信頼の登録を、利用者のものから切り離す
+
+    def tearDown(self):
+        deadline = time.time() + 30  # 裏の確かめが終わるのを待ってから消す
+        while os.path.exists(os.path.join(self.dir, 'session.lock')) and time.time() < deadline:
+            time.sleep(0.1)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def hook(self, *args, payload=None, env=None):
+        p = subprocess.run([sys.executable, '-I', HOOK] + list(args), capture_output=True, timeout=30, env=env or self.env,
+                           input=json.dumps(payload or {}).encode())
+        return p
+
+    def result(self, timeout=30):
+        """裏の確かめが書いた session.json(終わったもの)。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                with open(os.path.join(self.dir, 'session.json'), encoding='utf-8') as f:
+                    st = json.load(f)
+                if st.get('state') == 'done':
+                    return st
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.1)
+        self.fail('session.json was not written')
+
+    def test_session_hook_starts_the_check(self):
+        # 作り直しの記録が無い索引: 確かめは始まり、作り直さずに off を書く(hook はそれを待たずに返る)
+        p = self.hook('session', payload={'cwd': os.path.join(self.root, 'src'), 'source': 'new'})
+        self.assertEqual(p.returncode, 0)
+        self.assertIn('additionalContext', p.stdout.decode())
+        st = self.result()
+        self.assertEqual(st['result'], 'off')
+        self.assertIn('recipe', st['message'])
+        self.assertEqual(os.path.normcase(st['root']), os.path.normcase(os.path.abspath(self.root)))
+
+    def test_untrusted_recipe_is_not_rebuilt(self):
+        # この PC で作った登録の無い記録(細工したリポジトリに置かれうる)では、ltidx を動かさない
+        with open(os.path.join(self.dir, 'index.tsv.recipe.json'), 'w', encoding='utf-8') as f:
+            json.dump({'root': self.root, 'cdb': self.root, 'out': os.path.join(self.dir, 'index.tsv')}, f)
+        self.assertEqual(self.hook('start-update', os.path.join(self.root, 'src')).returncode, 0)
+        self.assertEqual(self.result()['result'], 'untrusted')
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'update.json')))
+
+    def test_turned_off_and_no_index(self):
+        for k in ('CRI_AUTO_UPDATE', 'CRI_SESSION_UPDATE'):
+            p = self.hook('start-update', self.root, env=dict(self.env, **{k: '0'}))
+            self.assertEqual(p.returncode, 1)
+            p = self.hook('session', payload={'cwd': self.root}, env=dict(self.env, **{k: '0'}))
+            self.assertIn('additionalContext', p.stdout.decode())  # 案内の 1 文は、切っても足す
+        other = tempfile.mkdtemp()
+        try:
+            self.assertEqual(self.hook('start-update', other).returncode, 1)  # 索引の無いフォルダ
+        finally:
+            shutil.rmtree(other)
+        self.assertEqual(self.hook('start-update').returncode, 1)  # 引数が無い
+        time.sleep(1)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'session.json')))
+
+    def test_detached_flags(self):
+        sys.path.insert(0, os.path.join(ROOT, 'scripts'))
+        try:
+            import cxxref_hook
+        finally:
+            sys.path.pop(0)
+        calls = []
+
+        def fake(args, **kw):
+            calls.append((args, kw))
+            if len(calls) == 1 and os.name == 'nt':
+                raise PermissionError('breakaway not allowed')  # ジョブが外すのを許さないとき、外さずに始め直す
+
+        old = {k: os.environ.pop(k, None) for k in ('CRI_AUTO_UPDATE', 'CRI_SESSION_UPDATE')}
+        try:
+            self.assertTrue(cxxref_hook.start_update(self.root, popen=fake))
+        finally:
+            os.environ.update({k: v for k, v in old.items() if v is not None})
+        args, kw = calls[-1]
+        self.assertEqual(args[1:3], ['-I', os.path.realpath(os.path.join(ROOT, 'mcp', 'autoupdate.py'))])
+        self.assertEqual(args[3:], ['--session', self.root])
+        self.assertEqual(kw['stdout'], subprocess.DEVNULL)
+        if os.name == 'nt':
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(calls[0][1]['creationflags'] & 0x01000000)  # 先にジョブから外して試す
+            flags = kw['creationflags']
+            self.assertFalse(flags & 0x01000000)
+            self.assertFalse(flags & subprocess.DETACHED_PROCESS)  # 子の ltidx が窓を開く
+            self.assertTrue(flags & subprocess.CREATE_NO_WINDOW and flags & subprocess.IDLE_PRIORITY_CLASS)
+        else:
+            self.assertTrue(kw['start_new_session'])
+
+
 class GrepRedirectTest(unittest.TestCase):
     """preToolUse の hook が、呼び出しの多い名前の grep を 1 回だけ断り、refs のコマンドを案内する(試作。
     CXXREF_GREP_REDIRECT=1 のときだけ)。"""
@@ -223,8 +331,9 @@ class GrepRedirectTest(unittest.TestCase):
         rows += self.calls('ns::Job::Wait', 5) + self.calls('ns::Job::Job', 5)
         with open(self.index, 'w', encoding='utf-8', newline='\n') as f:
             f.writelines(rows)
-        # 振り向けの記録を、利用者の %LOCALAPPDATA% に書かない
-        self.env = dict(os.environ, LOCALAPPDATA=os.path.join(self.root, 'appdata'), CXXREF_GREP_REDIRECT='1')
+        # 振り向けの記録を、利用者の %LOCALAPPDATA% に書かない。セッションの始めの裏の確かめは始めない
+        self.env = dict(os.environ, LOCALAPPDATA=os.path.join(self.root, 'appdata'), CXXREF_GREP_REDIRECT='1',
+                        CRI_SESSION_UPDATE='0')
 
     def tearDown(self):
         shutil.rmtree(self.root)
