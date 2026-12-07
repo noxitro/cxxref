@@ -167,9 +167,9 @@ MCP サーバーは、プラグインには入れていません。ツールの�
 ```json
 {
   "name": "cxxref",
-  "source": { "source": "github", "repo": "noxitro/cxxref", "ref": "v0.5.11" },
+  "source": { "source": "github", "repo": "noxitro/cxxref", "ref": "v0.5.12" },
   "description": "C++ reference index (clang libtooling) as a Copilot skill",
-  "version": "0.5.11"
+  "version": "0.5.12"
 }
 ```
 
