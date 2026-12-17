@@ -8,7 +8,7 @@ usage: python -I sample.py <出力の json>
 """
 import json, os, random, re, sys
 
-DATA = os.environ.get('CRI_BENCH_DATA', r'E:\dev\bench-data\cxxref')
+DATA = os.environ.get('CRI_BENCH_DATA') or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
 REPOS = {
     'requests': {'root': os.path.join(DATA, 'v13', 'requests'), 'src': ['src/requests'], 'ext': ('.py',),
                  'def': re.compile(r'^\s*def ([a-zA-Z][A-Za-z0-9_]*)\s*\(', re.M)},
@@ -71,6 +71,8 @@ def uses(cfg, name):
 
 
 def main():
+    if not os.path.isdir(DATA):
+        sys.exit(f'計測に使う写しの置き場がありません: {DATA}(環境変数 CRI_BENCH_DATA で指定します)')
     rng = random.Random(13)
     out = {}
     for key, cfg in REPOS.items():

@@ -116,6 +116,7 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--restore-o3de', action='store_true')
     a = ap.parse_args()
+    run13.need_data()
     if a.restore_o3de:
         o3de_restore()
         return

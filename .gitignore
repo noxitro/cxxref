@@ -14,4 +14,6 @@ bench/runs13/
 bench/runs-macro/
 # 公開しない計測の問題(別のコードベースの問題と正解・回答の書式)
 bench/local/
+# 計測に使う写し・索引・ツールの既定の置き場(CRI_BENCH_DATA で変えられる)
+bench/data/
 dist/
