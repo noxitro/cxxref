@@ -232,18 +232,20 @@ ltidx に `-dynamic`・`-static` の印を足した版(ブランチ `feat/virtua
 
 ## 計測に使うソースの写し
 
+写し・索引・ツールは 1 つのフォルダにまとめ、環境変数 `CRI_BENCH_DATA` で指定します(既定は `bench\data`)。構文チェックに使う LLVM のフォルダは `CRI_BENCH_LLVM` で指定します。下の表の場所は、`CRI_BENCH_DATA` からの相対パスです。
+
 正解の行番号は、ソースの写しに対するものです。写しは計測の外で書き換えないでください。`snapshot.py digest <写し>` の指紋で、写しが変わっていないかを確かめます(`batch.ps1 -Digest` は始める前と各回の後に確かめます)。指紋は、計測の道具が書き換える `.` で始まるフォルダ・ファイル(`.index` `.cdb` `.github` `.mcp.json`)を除いて作ります。
 
-| 写し | 場所(手元) | 指紋(SHA-256) |
+| 写し | 場所 | 指紋(SHA-256) |
 |---|---|---|
-| コードベース A(2026-11-03 の作業ツリー。未コミットの変更を含む) | `E:\dev\bench-data\cxxref\` の下(フォルダ名は伏せます。`local\codebase-a.json` に書く) | `d15d190d64f53034e5312f6d669708b9a3b6a44b5650cd43687759b8d6598e6a`(1,764 ファイル) |
-| コードベース B | `E:\dev\bench-data\cxxref\b` | `58c865fb54c9a4c1d3a01cd500bba354c32c0b2b8371f7966becddcc02f3d805`(1,667 ファイル) |
-| コードベース C(X86 だけを、アサーションありの Release で構成) | `E:\dev\bench-data\cxxref\` の下(フォルダ名は伏せます) | `bbacd634c6ad35de17a2f16becc3f5822bfbf4c206ad9a04359a035636338bb1`(10,338 ファイル) |
-| O3DE 2605.0(`3db6943`。Ninja・profile・unity build なし・テストなしで構成。`build/` は `.snapshot-exclude` で指紋から除く) | `E:\dev\bench-data\cxxref\o3de-src` | `d26eea97d767cecd8a24c030e1cc8833f1ef269b8e03ef0d210cb134ac50254a`(29,950 ファイル) |
+| コードベース A(2026-11-03 の作業ツリー。未コミットの変更を含む) | `local\codebase-a.json` の `path` に書く | `d15d190d64f53034e5312f6d669708b9a3b6a44b5650cd43687759b8d6598e6a`(1,764 ファイル) |
+| コードベース B | `b` | `58c865fb54c9a4c1d3a01cd500bba354c32c0b2b8371f7966becddcc02f3d805`(1,667 ファイル) |
+| コードベース C(X86 だけを、アサーションありの Release で構成) | 任意(台本の引数で渡す) | `bbacd634c6ad35de17a2f16becc3f5822bfbf4c206ad9a04359a035636338bb1`(10,338 ファイル) |
+| O3DE 2605.0(`3db6943`。Ninja・profile・unity build なし・テストなしで構成。`build/` は `.snapshot-exclude` で指紋から除く) | `o3de-src` | `d26eea97d767cecd8a24c030e1cc8833f1ef269b8e03ef0d210cb134ac50254a`(29,950 ファイル) |
 
 O3DE の問題(O1〜O3)は公開しています(`tasks-o3de.json`・`answer-format-o3de.md`)。O3DE は誰でも同じ版を取ってこられるので、写しの作り方を `../docs/design.md` の「大規模な公開コード」に書きました。正解は索引を使わずに rg と読解で作り、判定の理由を各問の `note` に残しています。
 
-UE5 5.8.4(`5.8.4-release`、`f45729c0b`)の写しは、Epic のアカウントを GitHub に結んだうえで、次の手順で作りました(`E:\dev\bench-data\cxxref\ue5-5.8.4`)。Setup.bat は、依存物を取るほかに再頒布パッケージの導入とエンジンの登録をするので使いません。
+UE5 5.8.4(`5.8.4-release`、`f45729c0b`)の写しは、Epic のアカウントを GitHub に結んだうえで、次の手順で作りました(場所は `ue5-5.8.4`)。Setup.bat は、依存物を取るほかに再頒布パッケージの導入とエンジンの登録をするので使いません。
 
 1. `git clone --depth 1 --branch 5.8.4-release https://github.com/EpicGames/UnrealEngine.git`
 2. `Engine\Binaries\DotNET\GitDependencies\win-x64\GitDependencies.exe --force --exclude=Mac --exclude=Linux --exclude=LinuxArm64 --exclude=Android --exclude=IOS --exclude=TVOS --exclude=VisionOS`(20.4 GB)
