@@ -29,10 +29,15 @@ from datetime import datetime, timezone
 
 BENCH = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(BENCH)
-DATA = os.environ.get('CRI_BENCH_DATA', r'E:\dev\bench-data\cxxref')
+DATA = os.environ.get('CRI_BENCH_DATA') or os.path.join(BENCH, 'data')  # 写し・索引・ツールの置き場
 V13 = os.path.join(DATA, 'v13')
 RUNS = os.path.join(BENCH, 'runs13')
 
+
+
+def need_data():
+    if not os.path.isdir(DATA):
+        sys.exit(f'計測に使う写しの置き場がありません: {DATA}(環境変数 CRI_BENCH_DATA で指定します)')
 
 
 def local_codebase():
@@ -300,6 +305,7 @@ def main():
     ap.add_argument('--max-ai-credits', default='300')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
+    need_data()
 
     task = next(t for t in json.load(open(os.path.join(BENCH, a.tasks), encoding='utf-8')) if t['id'] == a.task)
     w = WORKSPACES[task['repo']]

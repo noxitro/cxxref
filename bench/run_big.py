@@ -89,6 +89,7 @@ def main():
     a = ap.parse_args()
     if a.cond == 'R' and not a.skill_ref:
         ap.error('--cond R needs --skill-ref')
+    run13.need_data()
 
     ws = os.path.abspath(a.ws)
     task = next(t for t in json.load(open(os.path.join(BENCH, a.tasks), encoding='utf-8')) if t['id'] == a.task)

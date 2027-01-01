@@ -5,9 +5,9 @@ v13 の段階 2 の正解づくりと採点に使う(cxxref の索引は使わ�
   (どの TU がどのヘッダーを読むかだけ。呼び出しの解決には使わない)
 - check(ws, tus, overlay): 各 TU のエラー(path, line, col, message)の一覧
 """
-import concurrent.futures as cf, json, os, re, subprocess, tempfile
+import concurrent.futures as cf, json, os, re, subprocess, sys, tempfile
 
-LLVM = os.environ.get('CRI_BENCH_LLVM', r'E:\tools\llvm-23.1.4')
+LLVM = os.environ.get('CRI_BENCH_LLVM', '')  # LLVM を入れたフォルダ
 CLANG_CL = os.path.join(LLVM, 'bin', 'clang-cl.exe')
 DROP = re.compile(r'^/(Yu|Yc|Fp|Fo|Fd|Fa|Fe|FR|Fr|Zi|ZI|Z7|MP|Gm|FS)')  # 大文字小文字を区別する(/fp:precise は残す)
 DIAG = re.compile(r'^(?P<path>[A-Za-z]:[^()]+?)\((?P<line>\d+),(?P<col>\d+)\)\s*:\s*error\s*:\s*(?P<msg>.*)$')
@@ -89,6 +89,8 @@ def _one(e, overlay):
 
 def check(cdb, tus, overlay=None, jobs=4):
     """{tu: (returncode, [errors])}"""
+    if not os.path.isfile(CLANG_CL):
+        sys.exit('clang-cl.exe がありません(環境変数 CRI_BENCH_LLVM に LLVM のフォルダを指定します)')
     out = {}
     with cf.ThreadPoolExecutor(jobs) as ex:
         for f, rc, errs in ex.map(lambda t: _one(cdb[t], overlay), sorted(t for t in tus if t in cdb)):
